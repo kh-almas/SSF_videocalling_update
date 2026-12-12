@@ -12,6 +12,7 @@ npm-debug.log
 .cache
 
 # personal
+.env
 config.js
 docker-compose.yml
 docker-push.sh
@@ -23,4 +24,3 @@ security
 
 # virtual background
 custom
-config.bat
