@@ -24,7 +24,7 @@ module.exports = class Room {
         this._isBroadcasting = false;
         // ##########################
         this._isLocked = false;
-        this._isLobbyEnabled = false;
+        this._isLobbyEnabled = config?.moderation?.room?.lobby || false;
         this._roomPassword = null;
         this._hostOnlyRecording = false;
         // Server-side whiteboard lock state. Authoritative — does not depend on the client
@@ -85,7 +85,7 @@ module.exports = class Room {
         this.shareMediaData = {};
 
         this.maxParticipants = config?.moderation?.room?.maxParticipants || 1000;
-        this.globalLobby = config?.moderation?.room?.lobby || false;
+        this.globalLobby = this._isLobbyEnabled;
     }
 
     // ####################################################
@@ -517,7 +517,7 @@ module.exports = class Room {
     }
 
     getLobbyPeers() {
-        return Array.from(this.peers.values()).filter((peer) => peer.peer_lobby);
+        return Array.from(this.peers.values()).filter((peer) => peer.peer_lobby && !peer.lobbyRejected);
     }
 
     // ####################################################

@@ -733,16 +733,7 @@ class RoomClient {
             this.getId('isUserPresenter').innerText = String(serverPresenter);
             window.localStorage.isReconnected = false;
 
-            // GLOBAL LOBBY ENABLED
-            if (room?.globalLobby) {
-                if (isPresenter) {
-                    localStorageSettings.lobby = true;
-                    lS.setSettings(localStorageSettings);
-                    console.warn('7.1-WARNING ----> GLOBAL Room Lobby detected, save the config');
-                }
-                rc.roomAction('globalLobbyOn', true, false);
-                console.warn('7.1-WARNING ----> GLOBAL Room Lobby detected');
-            }
+            isLobbyEnabled = room.config.isLobbyEnabled;
 
             handleRules(isPresenter);
 
@@ -871,7 +862,9 @@ class RoomClient {
                 peer_info;
 
             if (peer_lobby) {
-                this.lobbyAddPear({ peer_id, peer_avatar, peer_name });
+                if (isPresenter && !this.peers.get(peer).lobbyRejected) {
+                    this.lobbyAddPear({ peer_id, peer_avatar, peer_name });
+                }
                 continue;
             }
 
@@ -1313,7 +1306,10 @@ class RoomClient {
             this.peer_info.peer_presenter = data.status;
             this.getId('isUserPresenter').innerText = data.status;
 
+            isLobbyEnabled = data.lobbyEnabled;
+            this.lobbyPears = Object.fromEntries(data.lobbyPeers.map((peer) => [peer.peer_id, peer]));
             handleRules(isPresenter);
+            this.lobbyRefreshUi();
             getRoomParticipants();
 
             this.userLog('success', 'You are now moderator', 'top-end');
@@ -10581,7 +10577,6 @@ class RoomClient {
             broadcast: true,
         };
         this.socket.emit('roomLobby', data);
-        this.lobbyRemovePear(peer_id);
     }
 
     lobbyAcceptAll() {
@@ -10590,7 +10585,6 @@ class RoomClient {
         if (lobbyPearsIds.length > 0) {
             const data = this.lobbyGetData('accept', lobbyPearsIds);
             this.socket.emit('roomLobby', data);
-            this.lobbyRemoveAll();
         } else {
             this.userLog('info', 'No participants in lobby detected', 'top-end');
         }
@@ -10601,7 +10595,6 @@ class RoomClient {
         if (lobbyPearsIds.length > 0) {
             const data = this.lobbyGetData('reject', lobbyPearsIds);
             this.socket.emit('roomLobby', data);
-            this.lobbyRemoveAll();
         } else {
             this.userLog('info', 'No participants in lobby detected', 'top-end');
         }
@@ -10627,6 +10620,7 @@ class RoomClient {
     }
 
     lobbyRefreshUi() {
+        switchLobby.disabled = this.lobbyParticipantsCount() > 0;
         let lobbyTr = this.getId('lobbyTbTemplate').innerHTML;
         const lobbyTb = this.getId('lobbyTb');
 

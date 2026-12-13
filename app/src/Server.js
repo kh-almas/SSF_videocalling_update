@@ -608,6 +608,12 @@ function lobbyApprovalKey(username, peerUuid) {
     return JSON.stringify([username || '', peerUuid]);
 }
 
+function rememberLobbyApproval(room, username, peerUuid) {
+    if (!peerUuid) return;
+    if (!lobbyApprovedPeers.has(room)) lobbyApprovedPeers.set(room, new Set());
+    lobbyApprovedPeers.get(room).add(lobbyApprovalKey(username, peerUuid));
+}
+
 const CALL_RECOVERY_MS = 45000;
 const CALL_PROBE_MS = 3000;
 const callSessions = new Map();
@@ -3084,7 +3090,7 @@ function startServer() {
 
             const isBreakoutRoomCheck = socket.room_id.includes('_breakout_');
 
-            const isLobbyEnabled = room.isLobbyEnabled() || room.isGlobalLobbyEnabled();
+            const isLobbyEnabled = room.isLobbyEnabled();
 
             const roomApprovedPeers = lobbyApprovedPeers.get(room);
 
@@ -3168,6 +3174,9 @@ function startServer() {
             if (socket.callSession) {
                 socket.callSession.admitted = true;
                 socket.callSession.unlocked = room.isLocked();
+                if (!isLobbyEnabled && !isBreakoutRoomCheck && !isPresenter) {
+                    rememberLobbyApproval(room, authenticatedUsername, peer_uuid);
+                }
             }
             cb(room.toJson());
         });
@@ -3249,7 +3258,15 @@ function startServer() {
                 peer_presenter: makePresenter,
             };
 
-            room.sendTo(peer_id, 'presenterChanged', payload);
+            room.sendTo(peer_id, 'presenterChanged', {
+                ...payload,
+                lobbyEnabled: room.isLobbyEnabled(),
+                lobbyPeers: makePresenter ? room.getLobbyPeers().map((waiting) => ({
+                    peer_id: waiting.id,
+                    peer_name: waiting.peer_name,
+                    peer_avatar: waiting.peer_avatar,
+                })) : [],
+            });
 
             room.broadCast(socket.id, 'updatePeerInfo', {
                 ...payload,
@@ -3855,6 +3872,9 @@ function startServer() {
                         if (socket.callSession) {
                             socket.callSession.admitted = true;
                             socket.callSession.unlocked = true;
+                            if (!room.isLobbyEnabled() && !isPresenter && !room.id.includes('_breakout_')) {
+                                rememberLobbyApproval(room, socket.callSession.username, socket.callSession.uuid);
+                            }
                         }
                     }
                     room.sendTo(socket.id, 'roomPassword', roomData);
@@ -3864,19 +3884,17 @@ function startServer() {
                     room.setLocked(false);
                     room.broadCast(socket.id, 'roomAction', data.action);
                     break;
-                case 'globalLobbyOn':
-                    if (!room.isGlobalLobbyEnabled()) return;
-                    room.setLobbyEnabled(true);
-                    break;
                 case 'lobbyOn':
-                    if (!isPresenter) return;
-                    room.setLobbyEnabled(true);
-                    room.broadCast(socket.id, 'roomAction', data.action);
-                    break;
                 case 'lobbyOff':
-                    if (!isPresenter) return;
-                    room.setLobbyEnabled(false);
-                    room.broadCast(socket.id, 'roomAction', data.action);
+                    if (!isPresenter || room.id.includes('_breakout_')) return;
+                    if (room.getLobbyPeers().length) {
+                        room.sendTo(socket.id, 'roomAction', room.isLobbyEnabled() ? 'lobbyOn' : 'lobbyOff');
+                        return;
+                    }
+                    room.setLobbyEnabled(data.action === 'lobbyOn');
+                    for (const presenter of room.getPresenterPeers()) {
+                        room.sendTo(presenter.id, 'roomAction', data.action);
+                    }
                     break;
                 case 'hostOnlyRecordingOn':
                     if (!isPresenter) return;
@@ -3931,7 +3949,16 @@ function startServer() {
                 broadcast: data.broadcast,
             });
 
-            const pears_id = data.peers_id ? data.peers_id : [data.peer_id];
+            if (data.peers_id && !Array.isArray(data.peers_id)) return;
+            const waitingIds = new Set(room.getLobbyPeers().map((waiting) => waiting.id));
+            const pears_id = (data.peers_id || [data.peer_id]).filter((id) => waitingIds.has(id));
+            if (!pears_id.length) return;
+            if (data.peers_id) data.peers_id = pears_id;
+
+            if (data.lobby_status === 'reject') {
+                // A declined guest stays blocked from media until leaving, but no longer needs a decision.
+                for (const id of pears_id) room.getPeer(id).lobbyRejected = true;
+            }
 
             // Also send to all presenters to update lobby UI on there side
             const send_to_pears_id = pears_id.concat(room.getPresenterPeers().map((peer) => peer.id));
@@ -3949,15 +3976,7 @@ function startServer() {
                     const approvedPeerUuid = approvedPeer.peer_info?.peer_uuid;
                     const session = io.sockets.sockets.get(approvedPeerId)?.callSession;
 
-                    if (approvedPeerUuid) {
-                        if (!lobbyApprovedPeers.has(room)) {
-                            lobbyApprovedPeers.set(room, new Set());
-                        }
-
-                        lobbyApprovedPeers
-                            .get(room)
-                            .add(lobbyApprovalKey(session?.username, approvedPeerUuid));
-                    }
+                    rememberLobbyApproval(room, session?.username, approvedPeerUuid);
 
                     approvedPeer.updatePeerInfo({
                         type: 'lobby',

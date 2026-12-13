@@ -1470,6 +1470,7 @@ async function whoAreYou() {
         if (serverButtons) {
             // Merge serverButtons into BUTTONS, keeping the existing keys in BUTTONS if they are not present in serverButtons
             BUTTONS = mergeConfig(BUTTONS, serverButtons);
+            ORIGINAL_BUTTONS.settings.lobbyButton = BUTTONS.settings.lobbyButton;
 
             console.log('04 ----> AXIOS ROOM BUTTONS SETTINGS', {
                 serverButtons: serverButtons,
@@ -2151,7 +2152,6 @@ function roomIsReady() {
     BUTTONS.settings.fileSharing && show(fileShareButton);
     BUTTONS.settings.lockRoomButton && show(lockRoomButton);
     hide(broadcastingButton);
-    BUTTONS.settings.lobbyButton && hide(lobbyButton);
     BUTTONS.settings.sendEmailInvitation && hide(sendEmailInvitation);
     !BUTTONS.settings.customNoiseSuppression && hide(noiseSuppressionButton);
     BUTTONS.settings.tabNotificationsBtn && show(tabNotificationsBtn);
@@ -3876,11 +3876,10 @@ function handleSelects() {
         e.target.blur();
     };
     switchLobby.onchange = (e) => {
-        isLobbyEnabled = e.currentTarget.checked;
-        rc.roomAction(isLobbyEnabled ? 'lobbyOn' : 'lobbyOff');
-        rc.lobbyToggle();
-        localStorageSettings.lobby = isLobbyEnabled;
-        lS.setSettings(localStorageSettings);
+        const enabled = e.currentTarget.checked;
+        e.currentTarget.checked = isLobbyEnabled;
+        if (!isPresenter || rc.lobbyParticipantsCount() > 0) return;
+        rc.roomAction(enabled ? 'lobbyOn' : 'lobbyOff', true, false);
         e.target.blur();
     };
     switchPitchBar.onchange = (e) => {
@@ -4969,10 +4968,12 @@ function handleRoomClientEvents() {
         }
         sound('lobby');
         isLobbyEnabled = true;
+        switchLobby.checked = true;
     });
     rc.on(RoomClient.EVENTS.lobbyOff, () => {
         console.log('Room event: Client room lobby disabled');
         isLobbyEnabled = false;
+        switchLobby.checked = false;
     });
     rc.on(RoomClient.EVENTS.hostOnlyRecordingOn, () => {
         if (isRulesActive && !isPresenter) {

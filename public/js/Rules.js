@@ -197,16 +197,8 @@ function handleRules(isPresenter) {
         if (isBroadcastingEnabled) rc.toggleRoomBroadcasting();
         // Room lobby
         // Room lobby
-        const isBreakoutRoom = room_id.includes('_breakout_');
-
-        if (!isBreakoutRoom) {
-            isLobbyEnabled = localStorageSettings.lobby;
-            switchLobby.checked = isLobbyEnabled;
-            rc.roomAction(isLobbyEnabled ? 'lobbyOn' : 'lobbyOff', true, false);
-        } else {
-            isLobbyEnabled = false;
-            switchLobby.checked = false;
-        }
+        switchLobby.checked = isLobbyEnabled;
+        switchLobby.disabled = rc.lobbyParticipantsCount() > 0;
         // Room host-only-recording
         hostOnlyRecording = localStorageSettings.host_only_recording;
         switchHostOnlyRecording.checked = hostOnlyRecording;
@@ -257,7 +249,7 @@ function handleRules(isPresenter) {
     BUTTONS.settings.lockRoomButton ? show(lockRoomButton) : hide(lockRoomButton);
     BUTTONS.settings.unlockRoomButton ? show(unlockRoomButton) : hide(unlockRoomButton);
     BUTTONS.settings.broadcastingButton ? hide(broadcastingButton) : hide(broadcastingButton);
-    BUTTONS.settings.lobbyButton ? hide(lobbyButton) : hide(lobbyButton);
+    isPresenter && BUTTONS.settings.lobbyButton && !room_id.includes('_breakout_') ? show(lobbyButton) : hide(lobbyButton);
     BUTTONS.settings.sendEmailInvitation ? hide(sendEmailInvitation) : hide(sendEmailInvitation);
     BUTTONS.settings.micOptionsButton ? show(micOptionsButton) : hide(micOptionsButton);
     BUTTONS.settings.tabNotificationsBtn ? show(tabNotificationsBtn) : hide(tabNotificationsBtn);
