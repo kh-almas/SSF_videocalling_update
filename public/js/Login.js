@@ -15,6 +15,11 @@ const selectRoom = document.getElementById('selectRoom');
 const joinSelectRoomBtn = document.getElementById('joinSelectRoomButton');
 const generateRoomBtn = document.getElementById('generateRoomButton');
 
+if (new URLSearchParams(window.location.search).get('fresh') === '1') {
+    window.sessionStorage.removeItem('peer_token');
+    window.sessionStorage.removeItem('authenticated_peer_name');
+}
+
 const togglePasswordBtn = document.getElementById('togglePassword');
 if (togglePasswordBtn) {
     togglePasswordBtn.onclick = () => {
@@ -155,6 +160,8 @@ function login() {
 
                     // Never carry the guest URL name after authenticated login
                     joinParams.delete('name');
+                    joinParams.delete('fresh');
+                    joinParams.delete('token');
 
                     window.location.href = '/join/?' + joinParams.toString();
                     return;

@@ -498,7 +498,7 @@ module.exports = class Room {
         return producerList;
     }
 
-    removePeer(socket_id) {
+    removePeer(socket_id, keepRoom = false) {
         if (!this.peers.has(socket_id)) return;
 
         const peer = this.getPeer(socket_id);
@@ -507,7 +507,7 @@ module.exports = class Room {
 
         this.delPeer(peer);
 
-        if (this.getPeersCount() === 0) {
+        if (this.getPeersCount() === 0 && !keepRoom) {
             this.close();
         }
     }

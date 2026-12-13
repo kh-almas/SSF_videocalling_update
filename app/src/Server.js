@@ -597,8 +597,115 @@ const roomList = new Map(); // All Rooms
 // presenters[room_id][peer_uuid] = presenter info
 const presenters = {}; // Collect presenters grp by roomId
 
-// Stores lobby-approved peer UUIDs for each room
-const lobbyApprovedPeers = new Map();
+// Private meetings keep roles by account. Keep the account off the peer data sent to clients.
+const presenterRoles = new WeakMap();
+const peerAccounts = new WeakMap();
+
+// Scope approvals to the meeting instance, even when a room URL is reused.
+const lobbyApprovedPeers = new WeakMap();
+
+function lobbyApprovalKey(username, peerUuid) {
+    return JSON.stringify([username || '', peerUuid]);
+}
+
+const CALL_RECOVERY_MS = 45000;
+const CALL_PROBE_MS = 3000;
+const callSessions = new Map();
+const callLoginAfter = new Map();
+const pendingCallJoins = new Set();
+
+function callCookie(req, name) {
+    const prefix = name + '=';
+    return (req.headers.cookie || '').split(/;\s*/).find((part) => part.startsWith(prefix))?.slice(prefix.length);
+}
+
+function setCallCookie(req, res, name, value) {
+    res.cookie(name, value, { httpOnly: true, sameSite: 'lax', secure: req.secure || host.startsWith('https://') });
+}
+
+function callBrowser(req, res, fresh = false) {
+    let id = callCookie(req, 'callBrowser');
+    if ((!id || fresh) && res) {
+        id = uuidv4();
+        setCallCookie(req, res, 'callBrowser', id);
+    }
+    return id ? CryptoJS.SHA256(id).toString() : '';
+}
+
+function callLoginAllowed(req, login, roomId, checkedSocket = false) {
+    const username = String(login.username || '').trim().toLowerCase();
+    const browser = callBrowser(req);
+    if (login.browser && login.browser !== browser) return false;
+    const current = callSessions.get(username);
+    if (current && !current.revoked && browser && current.browser === browser && current.room.id !== roomId &&
+        current.loginAt === login.loginAt && Date.now() - current.lastSeen < CALL_RECOVERY_MS) return true;
+    const cutoff = callLoginAfter.get(username);
+    if (cutoff && (!login.loginAt || login.loginAt <= cutoff.lastSeen)) return false;
+    if (!current || !current.admitted) return true;
+    if (current.socket && !checkedSocket && browser !== current.browser) return true;
+    return login.loginAt > current.lastSeen ||
+        (!current.revoked && browser && browser === current.browser && Date.now() - current.lastSeen < CALL_RECOVERY_MS);
+}
+
+function requireNewCallLogin(session) {
+    const { username, lastSeen, expires, loginAt, browser } = session;
+    const cutoff = { lastSeen, browser, roomId: session.room.id };
+    callLoginAfter.set(username, cutoff);
+    const timer = setTimeout(() => {
+        if (callLoginAfter.get(username) === cutoff) callLoginAfter.delete(username);
+    }, Math.max(CALL_RECOVERY_MS, expires - (loginAt || lastSeen)));
+    timer.unref();
+}
+
+function prepareCallRecovery(req, res, roomId) {
+    const browser = callBrowser(req, res);
+    const room = roomList.get(roomId);
+    for (const session of callSessions.values()) {
+        if (session.browser !== browser || session.room !== room || !session.admitted || session.revoked) continue;
+        const requestedAt = Date.now();
+        if (requestedAt - session.lastSeen >= CALL_RECOVERY_MS) {
+            session.ticket = null;
+            return res.redirect('/login?room=' + encodeURIComponent(roomId) + '&fresh=1');
+        }
+        // Only this timely request can finish loading after the original deadline.
+        session.ticket = uuidv4();
+        session.ticketUntil = requestedAt + CALL_RECOVERY_MS;
+        setCallCookie(req, res, 'callResume', session.ticket);
+        return htmlInjector.injectHtml(views.room, res);
+    }
+    for (const cutoff of callLoginAfter.values()) {
+        if (cutoff.browser === browser && cutoff.roomId === roomId) {
+            return res.redirect('/login?room=' + encodeURIComponent(roomId) + '&fresh=1');
+        }
+    }
+}
+
+function releaseCall(session) {
+    clearInterval(session.heartbeat);
+    clearTimeout(session.expiry);
+    if (callSessions.get(session.username) === session) callSessions.delete(session.username);
+    const room = session.room;
+    if (roomList.get(room.id) !== room || room.getPeersCount() || !room.recovering) return;
+    if ([...callSessions.values()].some((other) => other.room === room)) return;
+    room.close();
+    roomList.delete(room.id);
+    delete presenters[room.id];
+    presenterRoles.delete(room);
+    lobbyApprovedPeers.delete(room);
+}
+
+function expireCall(session) {
+    const remaining = Math.max(session.lastSeen + CALL_RECOVERY_MS, session.ticketUntil || 0) - Date.now();
+    if (remaining <= 0) return releaseCall(session);
+    session.expiry = setTimeout(() => expireCall(session), remaining);
+    session.expiry.unref();
+}
+
+function checkCallSocket(socket) {
+    return new Promise((resolve) => {
+        socket.timeout(CALL_PROBE_MS).emit('callAlive', (err) => resolve(!err));
+    });
+}
 
 const streams = {}; // Collect all rtmp streams
 const STREAM_TIMEOUT_MS = 60 * 1000; // Cleanup orphaned streams after 60s of inactivity
@@ -913,6 +1020,15 @@ function startServer() {
 
     // Logout Route
     app.get('/logout', (req, res) => {
+        const browser = callBrowser(req);
+        for (const session of callSessions.values()) {
+            if (!browser || session.browser !== browser) continue;
+            session.revoked = true;
+            requireNewCallLogin(session);
+            if (!session.socket) releaseCall(session);
+        }
+        res.clearCookie('callBrowser');
+        res.clearCookie('callResume');
         if (OIDC.enabled) {
             req.logout(); // Logout user
         }
@@ -1151,6 +1267,9 @@ function startServer() {
                 return res.redirect('/');
             }
 
+            prepareCallRecovery(req, res, room);
+            if (res.headersSent) return;
+
             let peerUsername = '';
             let peerPassword = '';
             let isPeerValid = false;
@@ -1164,7 +1283,11 @@ function startServer() {
                         return res.status(401).json({ message: 'Invalid Token' });
                     }
 
-                    const { username, password, presenter } = checkXSS(decodeToken(token));
+                    const login = checkXSS(decodeToken(token));
+                    if (!callLoginAllowed(req, login, room)) {
+                        return res.redirect('/login?room=' + encodeURIComponent(room) + '&fresh=1');
+                    }
+                    const { username, password, presenter } = login;
 
                     peerUsername = username;
                     peerPassword = password;
@@ -1243,6 +1366,8 @@ function startServer() {
             return res.redirect('/');
         }
 
+        prepareCallRecovery(req, res, roomId);
+        if (res.headersSent) return;
         const allowRoomAccess = isAllowedRoomAccess('/join/:roomId', req, hostCfg, roomList, roomId);
 
         if (allowRoomAccess) {
@@ -1358,7 +1483,7 @@ function startServer() {
             );
 
             const user = hostCfg.users.find((user) => user.displayname === username || user.username === username);
-            const token = encodeToken({ username: username, password: password, presenter: isPresenter });
+            const token = encodeToken({ username, password, presenter: isPresenter, browser: callBrowser(req, res, true) });
             const allowedRooms = await getUserAllowedRooms(username, password);
 
             log.debug('login -------------->', { displayName: user?.displayname || username });
@@ -1371,7 +1496,7 @@ function startServer() {
         if (isPeerValid) {
             log.debug('PEER LOGIN OK', { ip: ip, authorized: true });
             const isPresenter = hostCfg?.presenters?.list?.includes(username) || false;
-            const token = encodeToken({ username: username, password: password, presenter: isPresenter });
+            const token = encodeToken({ username, password, presenter: isPresenter, browser: callBrowser(req, res, true) });
             const allowedRooms = await getUserAllowedRooms(username, password);
             return res.status(200).json({ message: token, allowedRooms: allowedRooms });
         } else {
@@ -1970,7 +2095,17 @@ function startServer() {
             // End the meeting
             const { room } = req.params;
             const { redirect } = req.body || {};
+            const meeting = roomList.get(room);
             const result = api.endMeeting(roomList, room, redirect);
+            if (result.success) {
+                presenterRoles.delete(meeting);
+                for (const session of callSessions.values()) {
+                    if (session.room.id === room) {
+                        session.revoked = true;
+                        releaseCall(session);
+                    }
+                }
+            }
             const status = result.success ? 200 : 404;
             res.status(status).json(result);
             // log.debug the output if all done
@@ -2326,6 +2461,29 @@ function startServer() {
     // ####################################################
 
     io.on('connection', (socket) => {
+        socket.on('resumeCall', (roomId, callback) => {
+            if (typeof callback !== 'function') return;
+            const ticket = callCookie(socket.request, 'callResume');
+            const browser = callBrowser(socket.request);
+            const room = roomList.get(roomId);
+            if (ticket && browser && room) {
+                for (const session of callSessions.values()) {
+                    if (session.room !== room || session.browser !== browser || session.ticket !== ticket ||
+                        session.revoked || Date.now() >= session.ticketUntil) continue;
+                    session.ticket = null;
+                    socket.resumeSession = session;
+                    const peer = session.socket && room.getPeer(session.socket.id);
+                    return callback({
+                        name: session.name,
+                        uuid: session.uuid,
+                        audio: peer?.peer_audio ?? session.audio,
+                        video: peer?.peer_video ?? session.video,
+                    });
+                }
+            }
+            callback(null);
+        });
+
         socket.on('clientError', (error) => {
             try {
                 log.error('Client error', error.message);
@@ -2424,6 +2582,10 @@ function startServer() {
 
                 socket.room_id = room_id;
 
+                if (socket.resumeSession && roomList.get(room_id) !== socket.resumeSession.room) {
+                    return callback({ error: 'unauthorized' });
+                }
+
                 /*
                 * The room already exists.
                 * The user is joining, so do not create another room log.
@@ -2467,6 +2629,10 @@ function startServer() {
                         const tokenData = checkXSS(
                             decodeToken(peer_token)
                         );
+
+                        if (!callLoginAllowed(socket.request, tokenData, room_id)) {
+                            return callback({ error: 'unauthorized' });
+                        }
 
                         creatorUsername = String(
                             tokenData?.username || ''
@@ -2664,6 +2830,17 @@ function startServer() {
 
             const room = getRoom(socket);
 
+            const resume = socket.resumeSession;
+            socket.resumeSession = null;
+            if (resume) {
+                if (resume.room !== room || resume.revoked ||
+                    Date.now() >= Math.max(resume.ticketUntil, resume.lastSeen + CALL_RECOVERY_MS) ||
+                    callSessions.get(resume.username) !== resume) return cb('unauthorized');
+                data.peer_info.peer_name = resume.name;
+                data.peer_info.peer_uuid = resume.uuid;
+                data.peer_info.peer_id = socket.id;
+            }
+
             const {
                 peer_name,
                 peer_id,
@@ -2678,9 +2855,12 @@ function startServer() {
 
             let is_presenter =false;
             let authenticatedUsername = '';
+            let login;
 
             // User Auth required or detect token, we check if peer valid
-            if (hostCfg.user_auth || peer_token) {
+            if (resume) {
+                authenticatedUsername = resume.username;
+            } else if (hostCfg.user_auth || peer_token) {
                 // Check JWT
                 if (peer_token) {
                     try {
@@ -2691,7 +2871,9 @@ function startServer() {
                             return cb('unauthorized');
                         }
 
-                        const { username, password, presenter } = checkXSS(decodeToken(peer_token));
+                        login = checkXSS(decodeToken(peer_token));
+                        if (!callLoginAllowed(socket.request, login, room.id)) return cb('unauthorized');
+                        const { username, password, presenter } = login;
 
                         const isPeerValid = await isAuthPeer(username, password);
 
@@ -2766,27 +2948,50 @@ function startServer() {
             }
 
             if (authenticatedUsername) {
-                const duplicateAccountSocket = Array.from(
-                    io.sockets.sockets.values()
-                ).find((connectedSocket) => {
-                    return (
-                        connectedSocket.id !== socket.id &&
-                        connectedSocket.authenticatedUsername ===
-                            authenticatedUsername
-                    );
-                });
-
-                if (duplicateAccountSocket) {
-                    log.warn('[Join] - Account already connected', {
-                        username: authenticatedUsername,
-                        existing_socket_id: duplicateAccountSocket.id,
-                        attempted_socket_id: socket.id,
-                    });
-
+                if (socket.callSession || pendingCallJoins.has(authenticatedUsername)) {
                     return cb('accountAlreadyActive');
                 }
 
-                socket.authenticatedUsername = authenticatedUsername;
+                pendingCallJoins.add(authenticatedUsername);
+                try {
+                    const previous = callSessions.get(authenticatedUsername);
+                    if (previous?.socket && await checkCallSocket(previous.socket)) {
+                        return cb('accountAlreadyActive');
+                    }
+                    if (!socket.connected || getRoom(socket) !== room) return cb('unauthorized');
+                    if (resume && (resume.revoked || callSessions.get(authenticatedUsername) !== resume)) {
+                        return cb('unauthorized');
+                    }
+                    if (login && !callLoginAllowed(socket.request, login, room.id, true)) return cb('unauthorized');
+                    if (previous?.socket) {
+                        previous.replacing = previous.room === room;
+                        previous.socket.disconnect(true);
+                    }
+                    const session = {
+                        username: authenticatedUsername,
+                        browser: callBrowser(socket.request),
+                        loginAt: resume?.loginAt ?? login?.loginAt,
+                        expires: resume?.expires ?? jwt.decode(peer_token).exp * 1000,
+                        name: peer_name,
+                        uuid: peer_uuid,
+                        room,
+                        socket,
+                        lastSeen: Date.now(),
+                    };
+                    callSessions.set(authenticatedUsername, session);
+                    if (previous) releaseCall(previous);
+                    if (resume && callLoginAfter.get(authenticatedUsername)?.browser === resume.browser) {
+                        callLoginAfter.delete(authenticatedUsername);
+                    }
+                    socket.callSession = session;
+                    socket.authenticatedUsername = authenticatedUsername;
+                    session.heartbeat = setInterval(async () => {
+                        if (await checkCallSocket(socket) && session.socket === socket) session.lastSeen = Date.now();
+                    }, 1000);
+                    session.heartbeat.unref();
+                } finally {
+                    pendingCallJoins.delete(authenticatedUsername);
+                }
             }
   
             // Remove old peer with same socket.id before adding new one
@@ -2796,8 +3001,12 @@ function startServer() {
             }
 
             const peersCountBeforeJoin = room.getPeersCount();
+            const recoveringRoom = room.recovering;
+            room.recovering = false;
 
-            room.addPeer(new Peer(socket.id, data));
+            const joiningPeer = new Peer(socket.id, data);
+            if (hostCfg.user_auth) peerAccounts.set(joiningPeer, authenticatedUsername);
+            room.addPeer(joiningPeer);
 
             const activeRooms = getActiveRooms();
 
@@ -2823,13 +3032,21 @@ function startServer() {
              */
             const isBreakoutRoom = socket.room_id.includes('_breakout_');
             const alreadyApprovedPresenter = !!presenters[socket.room_id][peer_uuid];
+            const isFirstPresenter = !isBreakoutRoom && !recoveringRoom &&
+                hostCfg?.presenters?.join_first && peersCountBeforeJoin === 0;
 
-            if (
+            if (hostCfg.user_auth) {
+                if (!presenterRoles.has(room)) presenterRoles.set(room, new Map());
+                const roles = presenterRoles.get(room);
+                const listed = hostCfg.presenters?.list?.some((name) => name.toLowerCase() === authenticatedUsername);
+                // An explicit removal overrides automatic assignment until another promotion.
+                if (authenticatedUsername && !roles.has(authenticatedUsername) && (isFirstPresenter || listed)) {
+                    roles.set(authenticatedUsername, true);
+                }
+            } else if (
                 alreadyApprovedPresenter ||
                 hostCfg?.presenters?.list?.includes(peer_name) ||
-                (!isBreakoutRoom &&
-                    hostCfg?.presenters?.join_first &&
-                    peersCountBeforeJoin === 0)
+                isFirstPresenter
             ) {
                 presenter.is_presenter = true;
                 presenters[socket.room_id][peer_uuid] = presenter;
@@ -2860,7 +3077,7 @@ function startServer() {
 
             peer.updatePeerInfo({ type: 'presenter', status: isPresenter });
 
-            if (room.isLocked() && !isPresenter) {
+            if (room.isLocked() && !isPresenter && !resume?.unlocked) {
                 log.debug('The user was rejected because the room is locked, and they are not a presenter');
                 return cb('isLocked');
             }
@@ -2869,18 +3086,19 @@ function startServer() {
 
             const isLobbyEnabled = room.isLobbyEnabled() || room.isGlobalLobbyEnabled();
 
-            const roomApprovedPeers = lobbyApprovedPeers.get(socket.room_id);
+            const roomApprovedPeers = lobbyApprovedPeers.get(room);
 
             const hasLobbyApproval = Boolean(
                 peer_uuid &&
                 roomApprovedPeers &&
-                roomApprovedPeers.has(peer_uuid)
+                roomApprovedPeers.has(lobbyApprovalKey(authenticatedUsername, peer_uuid))
             );
 
             if (
                 !isBreakoutRoomCheck &&
                 isLobbyEnabled &&
                 !isPresenter &&
+                !resume &&
                 !hasLobbyApproval
             ) {
                 peer.updatePeerInfo({ type: 'lobby', status: true });
@@ -2947,6 +3165,10 @@ function startServer() {
                 notifyMainRoomBreakoutCountChanged(socket.room_id);
             }
 
+            if (socket.callSession) {
+                socket.callSession.admitted = true;
+                socket.callSession.unlocked = room.isLocked();
+            }
             cb(room.toJson());
         });
 
@@ -2996,7 +3218,12 @@ function startServer() {
 
             const targetPeerUUID = targetPeer.peer_info.peer_uuid;
 
-            if (makePresenter) {
+            if (hostCfg.user_auth) {
+                const account = peerAccounts.get(targetPeer);
+                const roles = presenterRoles.get(room);
+                if (!account || !roles) return cb?.({ error: 'Target peer not found' });
+                roles.set(account, makePresenter);
+            } else if (makePresenter) {
                 presenters[socket.room_id][targetPeerUUID] = {
                     peer_ip: '',
                     peer_name: targetPeer.peer_info.peer_name,
@@ -3558,9 +3785,15 @@ function startServer() {
 
                         // Remove all stored presenter permissions for this room
                         delete presenters[roomId];
+                        presenterRoles.delete(room);
 
                         // Remove all stored lobby approvals for this room
-                        lobbyApprovedPeers.delete(roomId);
+                        lobbyApprovedPeers.delete(room);
+                        for (const session of callSessions.values()) {
+                            if (session.room !== room) continue;
+                            session.revoked = true;
+                            if (!session.socket) releaseCall(session);
+                        }
 
                         log.debug('[Room cleanup] - Room access data removed', {
                             room_id: roomId,
@@ -3619,6 +3852,10 @@ function startServer() {
                     if (data.password == room.getPassword()) {
                         roomData.room = room.toJson();
                         roomData.password = 'OK';
+                        if (socket.callSession) {
+                            socket.callSession.admitted = true;
+                            socket.callSession.unlocked = true;
+                        }
                     }
                     room.sendTo(socket.id, 'roomPassword', roomData);
                     break;
@@ -3710,21 +3947,23 @@ function startServer() {
                     if (!approvedPeer || !approvedPeer.peer_lobby) continue;
 
                     const approvedPeerUuid = approvedPeer.peer_info?.peer_uuid;
+                    const session = io.sockets.sockets.get(approvedPeerId)?.callSession;
 
                     if (approvedPeerUuid) {
-                        if (!lobbyApprovedPeers.has(socket.room_id)) {
-                            lobbyApprovedPeers.set(socket.room_id, new Set());
+                        if (!lobbyApprovedPeers.has(room)) {
+                            lobbyApprovedPeers.set(room, new Set());
                         }
 
                         lobbyApprovedPeers
-                            .get(socket.room_id)
-                            .add(approvedPeerUuid);
+                            .get(room)
+                            .add(lobbyApprovalKey(session?.username, approvedPeerUuid));
                     }
 
                     approvedPeer.updatePeerInfo({
                         type: 'lobby',
                         status: false,
                     });
+                    if (session) session.admitted = true;
 
                     handleJoinWebHook(room.id, approvedPeer.peer_info);
                 }
@@ -3949,6 +4188,13 @@ function startServer() {
             const room = getRoom(socket);
 
             if (data.action === 'ban') room.addBannedPeer(data.to_peer_uuid);
+            if (data.action === 'eject' || data.action === 'ban') {
+                for (const session of callSessions.values()) {
+                    if (session.room !== room || (session.socket?.id !== data.peer_id && session.uuid !== data.to_peer_uuid)) continue;
+                    session.revoked = true;
+                    if (!session.socket) releaseCall(session);
+                }
+            }
 
             data.broadcast
                 ? room.broadCast(data.peer_id, 'peerAction', data)
@@ -5190,7 +5436,20 @@ function startServer() {
 
         socket.on('disconnect', (reason) => {
             socket.authenticatedUsername = null;
-            if (!roomExists(socket)) {
+            const session = socket.callSession;
+            if (session) {
+                clearInterval(session.heartbeat);
+                session.socket = null;
+                socket.callSession = null;
+                if (session.admitted && !session.revoked && session.browser &&
+                    roomList.get(socket.room_id) === session.room && reason !== 'client namespace disconnect') {
+                    requireNewCallLogin(session);
+                    expireCall(session);
+                } else {
+                    releaseCall(session);
+                }
+            }
+            if (!roomExists(socket) || (session && getRoom(socket) !== session.room)) {
                 // Clean up socket listeners even if room doesn't exist
                 socket.removeAllListeners();
                 return;
@@ -5198,6 +5457,10 @@ function startServer() {
 
             const { room, peer } = getRoomAndPeer(socket);
 
+            if (session && peer) {
+                session.audio = peer.peer_audio;
+                session.video = peer.peer_video;
+            }
             const { peer_name, peer_uuid } = peer || {};
 
             const isPresenter = isPeerPresenter(socket.room_id, socket.id, peer_name, peer_uuid);
@@ -5218,7 +5481,10 @@ function startServer() {
                     .catch((error) => log.error('Error tracking disconnect event:', error.message));
             }
 
-            room.removePeer(socket.id);
+            if (peer && room.getPeersCount() === 1) {
+                room.recovering = session?.replacing || [...callSessions.values()].some((s) => s.room === room);
+            }
+            room.removePeer(socket.id, room.recovering);
 
             room.broadCast(socket.id, 'removeMe', removeMeData(room, peer_name, isPresenter));
 
@@ -5228,17 +5494,18 @@ function startServer() {
             }
 
             // Clean up this peer's presenter entry immediately
-            if (room.getPeersCount() === 0) {
+            if (room.getPeersCount() === 0 && !room.recovering) {
                 stopRTMPActiveStreams(isPresenter, room);
 
                 roomList.delete(socket.room_id);
 
                 delete presenters[socket.room_id];
+                presenterRoles.delete(room);
 
                 log.debug('[Disconnect] - Last peer - current presenters grouped by roomId', presenters);
             }
 
-            if (room.getPeersCount() === 0) {
+            if (room.getPeersCount() === 0 && !room.recovering) {
                 //
                 stopRTMPActiveStreams(isPresenter, room);
 
@@ -5266,6 +5533,11 @@ function startServer() {
         });
 
         socket.on('exitRoom', (_, callback) => {
+            if (socket.callSession) {
+                socket.callSession.revoked = true;
+                releaseCall(socket.callSession);
+                socket.callSession = null;
+            }
             if (!roomExists(socket)) {
                 return callback({
                     error: 'Not currently in a room',
@@ -5293,21 +5565,25 @@ function startServer() {
                     .catch((error) => log.error('Error tracking exitRoom event:', error.message));
             }
 
-            room.removePeer(socket.id);
+            if (peer && room.getPeersCount() === 1) {
+                room.recovering = [...callSessions.values()].some((s) => s.room === room && !s.socket);
+            }
+            room.removePeer(socket.id, room.recovering);
 
             room.broadCast(socket.id, 'removeMe', removeMeData(room, peer_name, isPresenter));
 
-            if (room.getPeersCount() === 0) {
+            if (room.getPeersCount() === 0 && !room.recovering) {
                 stopRTMPActiveStreams(isPresenter, room);
 
                 roomList.delete(socket.room_id);
 
                 delete presenters[socket.room_id];
+                presenterRoles.delete(room);
 
                 log.debug('[REMOVE ME] - Last peer - current presenters grouped by roomId', presenters);
             }
 
-            if (room.getPeersCount() === 0) {
+            if (room.getPeersCount() === 0 && !room.recovering) {
                 //
                 stopRTMPActiveStreams(isPresenter, room);
 
@@ -5500,6 +5776,12 @@ function startServer() {
 
     function isPeerPresenter(room_id, peer_id, peer_name, peer_uuid) {
         try {
+            if (hostCfg.user_auth) {
+                const meeting = roomList.get(room_id);
+                const account = peerAccounts.get(meeting?.getPeer(peer_id));
+                return !!account && presenterRoles.get(meeting)?.get(account) === true;
+            }
+
             if (!room_id || !peer_uuid) return false;
 
             if (!(room_id in presenters)) {
@@ -5612,6 +5894,8 @@ function startServer() {
             username: String(username),
             password: String(password),
             presenter: String(presenter),
+            browser: token.browser,
+            loginAt: Date.now(),
         };
 
         // Encrypt payload using AES encryption

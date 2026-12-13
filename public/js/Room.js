@@ -197,6 +197,16 @@ const socket = io({
     timeout: 20000,
 });
 
+socket.on('callAlive', (reply) => reply());
+
+window.addEventListener('online', () => {
+    if (rc && socket.disconnected && socket.active) {
+        socket.io.open((error) => {
+            if (!error) rc.handleReconnect();
+        });
+    }
+});
+
 let survey = {
     enabled: true,
     url: 'https://www.questionpro.com/t/AUs7VZq02P',
@@ -545,9 +555,8 @@ document.addEventListener('DOMContentLoaded', function () {
     updateBangladeshTime();
     setInterval(updateBangladeshTime, 1000);
 
-    socket.once('connect', () => {
-        initClient();
-    });
+    if (socket.connected) initClient();
+    else socket.once('connect', initClient);
 });
 
 function updateBangladeshTime() {
@@ -582,8 +591,17 @@ function initDocumentListener() {
 }
 
 async function initClient() {
+    const recovery = await new Promise((resolve) => {
+        socket.timeout(5000).emit('resumeCall', room_id, (err, session) => resolve(err ? null : session));
+    });
+    socket.resumingCall = recovery;
+    if (recovery) {
+        peer_name = recovery.name;
+        peer_uuid = recovery.uuid;
+        notify = false;
+    }
     // HOST_USER_AUTH=true: login before showing the pre-join interface
-    if (!peer_token) {
+    if (!peer_token && !recovery) {
         console.log('Authentication required. Redirecting to login...', {
             room: room_id,
         });
@@ -1478,6 +1496,8 @@ async function whoAreYou() {
     if (peer_name) {
         hide(loadingDiv);
         checkMedia();
+        if (socket.resumingCall?.audio === false) isAudioAllowed = false;
+        if (socket.resumingCall?.video === false) isVideoAllowed = false;
         if (!BUTTONS.main.startScreenButton) isScreenAllowed = false;
         getPeerInfo();
         joinRoom(peer_name, room_id);

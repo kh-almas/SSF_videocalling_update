@@ -531,12 +531,11 @@ class RoomClient {
                     peer_info: this.peer_info,
                 };
 
-                await this.join(data);
                 this.initSockets();
-                this._isConnected = true;
-                successCallback();
+                await this.join(data, successCallback);
             })
             .catch((error) => {
+                if (error === 'unauthorized') return this.userUnauthorized();
                 console.error('[CREATE ROOM ERROR]', error);
                 this.roomCreateDenied(error);
             });
@@ -553,8 +552,8 @@ class RoomClient {
         });
     }
 
-    async join(data) {
-        this.socket
+    async join(data, successCallback) {
+        return this.socket
             .request('join', data)
             .then(async (room) => {
                 console.log('##### JOIN ROOM #####', room);
@@ -610,6 +609,8 @@ class RoomClient {
                     return this.userUnauthorized();
                 }
 
+                if (room === 'isLocked' || room === 'isLobby' || room?.peers) successCallback();
+
                 if (room === 'isLocked') {
                     this.RoomIsLocked = true;
                     this.event(_EVENTS.roomLock);
@@ -647,7 +648,7 @@ class RoomClient {
     }
 
     usernameExists(peers) {
-        if (!peer_info.peer_token) {
+        if (!peer_info.peer_token && !this.socket.resumingCall) {
             // hack...
             for (let peer of Array.from(peers.keys()).filter((id) => id !== this.peer_id)) {
                 const _peer_info = peers.get(peer).peer_info;
@@ -686,6 +687,8 @@ class RoomClient {
         } else {
             await this.startLocalMedia();
         }
+        this._isConnected = this.socket.connected;
+        if (this._isConnected && this.socket.resumingCall) this.closeReconnectAlert(true);
     }
 
     async loadDeviceAndInitTransports() {
@@ -1889,9 +1892,7 @@ class RoomClient {
     }
 
     handleReconnect() {
-        this._isConnected = true;
-        this.closeReconnectAlert(true);
-        setTimeout(() => this.refreshBrowser(), 1400);
+        this.refreshBrowser();
     }
 
     handleReconnectFailed() {
@@ -1928,7 +1929,7 @@ class RoomClient {
         this.renderReconnectBanner({
             title: 'Back online',
             message: 'Connection restored.',
-            meta: 'Reloading',
+            meta: '',
             icon: 'fa-solid fa-wifi',
             state: 'restored',
             showSpinner: false,
@@ -1991,36 +1992,25 @@ class RoomClient {
     }
 
     refreshBrowser() {
+        if (this.rejoining) return;
+        this.rejoining = true;
         endRoomSession();
-        this.updatePeerInfoInLocalStorage();
         const reconnectDirectJoinURL = this.getReconnectDirectJoinURL();
-        setTimeout(() => {
-            this.exit(true);
-            openURL(reconnectDirectJoinURL);
-            this.removePeerInfoFromLocalStorage();
-        }, 100);
+        this.exit(true);
+        window.location.replace(reconnectDirectJoinURL);
     }
 
     getReconnectDirectJoinURL() {
-        const sfu_peer_info = this.getPeerInfoFromLocalStorage();
-        const { peer_audio, peer_video, peer_screen, peer_token } = sfu_peer_info
-            ? sfu_peer_info
-            : this.peer_info;
+        const { peer_audio, peer_video, peer_screen } = this.peer_info;
         const baseUrl = `${window.location.origin}/join`;
-        const queryParams = {
+        const queryParams = new URLSearchParams({
             room: this.room_id,
-            roomPassword: this.RoomPassword,
-            name: this.peer_name,
             audio: peer_audio,
             video: peer_video,
             screen: peer_screen,
             notify: 0,
-        };
-        if (peer_token) queryParams.token = peer_token;
-        const url = `${baseUrl}?${Object.entries(queryParams)
-            .map(([key, value]) => `${key}=${value}`)
-            .join('&')}`;
-        return url;
+        });
+        return `${baseUrl}?${queryParams}`;
     }
 
     // ####################################################
@@ -10775,7 +10765,7 @@ class RoomClient {
         endRoomSession();
 
         window.location.replace(
-            '/login?room=' + encodeURIComponent(this.room_id)
+            '/login?room=' + encodeURIComponent(this.room_id) + '&fresh=1'
         );
     }
 
