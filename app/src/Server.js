@@ -1097,7 +1097,8 @@ function startServer() {
 
         if (!OIDC.enabled && hostCfg.protected) {
             hostCfg.authenticated = false;
-            res.redirect('/login');
+            const { room } = checkXSS(req.query);
+            res.redirect(Validator.isValidRoomName(room) ? '/login?room=' + encodeURIComponent(room) : '/login');
             return;
         } else {
             htmlInjector.injectHtml(views.newRoom, res);

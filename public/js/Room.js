@@ -212,10 +212,7 @@ let survey = {
     url: 'https://www.questionpro.com/t/AUs7VZq02P',
 };
 
-let redirect = {
-    enabled: true,
-    url: '/newroom',
-};
+let redirect = null;
 
 let recCodecs = null;
 
@@ -5055,7 +5052,7 @@ function handleRoomClientEvents() {
 // ####################################################
 
 function initLeaveMeeting() {
-    openURL('/newroom');
+    openURL('/newroom?room=' + encodeURIComponent(room_id));
 }
 
 async function leaveRoom(allowCancel = true, disconnectAll = false) {
@@ -5104,7 +5101,7 @@ function leaveFeedback(allowCancel, disconnectAll = false) {
 function redirectOnLeave(disconnectAll = false) {
     endRoomSession();
     rc.exitRoom(disconnectAll);
-    redirect && redirect.enabled ? openURL(redirect.url) : openURL('/newroom');
+    redirect && redirect.enabled ? openURL(redirect.url) : initLeaveMeeting();
 }
 
 function userLog(icon, message, position = 'top-end', timer = 3000) {
